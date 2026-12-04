@@ -1,0 +1,68 @@
+"""Render the README result tables from results/*.json (so README numbers always come from
+recorded runs)."""
+import json
+from pathlib import Path
+
+R = Path(__file__).resolve().parents[1] / "results"
+
+
+def kernels_table():
+    d = json.loads((R / "kernels_h100.json").read_text())
+    rows = d["rows"]
+    out = []
+    for op in ("rmsnorm", "swiglu", "rope"):
+        sub = [r for r in rows if r["op"] == op]
+        if not sub:
+            continue
+        out.append(f"\n**{op}** (bf16)\n")
+        out.append("| shape | pass | impl | time (ms) | GB/s | % of HBM peak | speedup vs eager |")
+        out.append("|---|---|---|---:|---:|---:|---:|")
+        for shape in sorted({tuple(r["shape"]) for r in sub}):
+            for p in ("fwd", "fwd+bwd"):
+                grp = [r for r in sub if tuple(r["shape"]) == shape and r["pass"] == p]
+                if not grp:
+                    continue
+                eager = next(r["ms"] for r in grp if r["impl"] == "eager")
+                for r in grp:
+                    out.append(f"| {list(shape)} | {p} | {r['impl']} | {r['ms']:.3f} | "
+                               f"{r['gbps']:.0f} | {r['pct_peak']:.1f}% | {eager / r['ms']:.2f}x |")
+    sub = [r for r in rows if r["op"] == "linear_cross_entropy"]
+    if sub:
+        out.append("\n**fused linear + cross-entropy** (bf16, fwd+bwd, H=4096, V=128256)\n")
+        out.append("| tokens | impl | time (ms) | peak extra memory (MB) | memory vs eager |")
+        out.append("|---:|---|---:|---:|---:|")
+        for N in sorted({r["shape"][0] for r in sub}):
+            grp = [r for r in sub if r["shape"][0] == N]
+            em = next(r["peak_mem_mb"] for r in grp if r["impl"] == "eager")
+            for r in grp:
+                out.append(f"| {N} | {r['impl']} | {r['ms']:.2f} | {r['peak_mem_mb']:.0f} | "
+                           f"{r['peak_mem_mb'] / em:.2f}x |")
+    return "\n".join(out), d["env"]
+
+
+def train_table():
+    d = json.loads((R / "train_h100.json").read_text())
+    out = ["| kernels | torch.compile | batch x seq | tokens/s | step (ms) | peak mem (GB) |",
+           "|---|---|---|---:|---:|---:|"]
+    for mode, title in (("fixed_batch", "same batch"), ("max_batch", "largest batch that fits")):
+        out.append(f"| **{title}** | | | | | |")
+        for r in d["rows"]:
+            if r.get("mode") != mode:
+                continue
+            if "tokens_per_s" not in r:
+                out.append(f"| {r['kernels']} | {r['compile']} | – | "
+                           f"{'OOM' if r.get('oom') else 'error'} | | |")
+                continue
+            out.append(f"| {r['kernels']} | {r['compile']} | {r['batch']} x {r['seq']} | "
+                       f"{r['tokens_per_s']:,.0f} | {r['step_ms']:.0f} | {r['peak_mem_gb']:.1f} |")
+    return "\n".join(out), d["env"]
+
+
+if __name__ == "__main__":
+    for f in (kernels_table, train_table):
+        try:
+            t, e = f()
+            print(t)
+            print("\nenv:", e)
+        except FileNotFoundError as ex:
+            print("missing", ex.filename)

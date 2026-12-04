@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Nsight Compute: duration, DRAM bytes and DRAM throughput (% of peak) for every ftk kernel.
-# Usage (on lgn9):  source scripts/env.sh && CUDA_VISIBLE_DEVICES=0 bash bench/ncu_profile.sh
+# Usage:  source scripts/env.sh && CUDA_VISIBLE_DEVICES=0 bash bench/ncu_profile.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 NCU=${NCU:-$CUDA_HOME/bin/ncu}
