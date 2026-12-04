@@ -104,7 +104,12 @@ def main():
 
     if args.merge:
         parts = sorted(RESULTS.glob("train_part_*.json"))
-        rows = [r for p in parts for r in json.loads(p.read_text())["rows"]]
+        rows = []
+        for p in parts:
+            d = json.loads(p.read_text())
+            for r in d["rows"]:
+                r["git_commit"] = d["env"]["git_commit"]  # parts may come from different commits
+                rows.append(r)
         envs = [json.loads(p.read_text())["env"] for p in parts]
         write("train_h100.json", {"env": envs[0], "rows": rows})
         for p in parts:

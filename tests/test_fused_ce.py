@@ -121,3 +121,15 @@ def test_few_chunks_skip_fp32_weight_grad_accumulator():
     t = torch.randint(0, V, (N,), device="cuda")
     fp32_accum_mb = V * H * 4 / 2**20
     assert _peak_extra_mb(ops.fused_linear_cross_entropy, h, w, t) < fp32_accum_mb
+
+
+def test_works_under_torch_compile_with_fp32_accumulation():
+    # >4 chunks in bf16 takes the fp32 addmm(out_dtype=...) path, which dynamo cannot trace
+    torch.manual_seed(0)
+    h = torch.randn(1024, 256, device="cuda", dtype=torch.bfloat16)
+    w = (torch.randn(2000, 256, device="cuda") * 256**-0.5).to(torch.bfloat16)
+    t = torch.randint(0, 2000, (1024,), device="cuda")
+    fn = torch.compile(lambda a, b, c: ops.fused_linear_cross_entropy(a, b, c, chunk_size=100))
+    _, dh, dw = _grads(fn, h, w, t)
+    _, dh_r, dw_r = _grads(reference.linear_cross_entropy, h, w, t)
+    assert _rel_err(dh, dh_r) < 2e-2 and _rel_err(dw, dw_r) < 2e-2

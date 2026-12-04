@@ -107,6 +107,7 @@ def apply_rope(q, k, cos, sin):
 
 
 # ---------------------------------------------------------------- fused linear + CE
+@torch.compiler.disable  # opaque to torch.compile: the chunk loop runs eagerly (graph break)
 def fused_linear_cross_entropy(hidden, weight, target, ignore_index: int = -100,
                                chunk_size: int | None = None):
     """Mean cross-entropy of (hidden @ weight.T) vs target without materializing the logits.
