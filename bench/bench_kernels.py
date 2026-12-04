@@ -25,6 +25,8 @@ def _liger():
 
 
 def _fwd_bwd(fn, inputs, dy):
+    dy = dy.clone()  # private copy per implementation (some overwrite it in place)
+
     def run():
         y = fn(*inputs)
         torch.autograd.grad(y, [t for t in inputs if t.requires_grad], dy)
@@ -39,8 +41,11 @@ def _check(name, out, ref, atol=3e-2, rtol=3e-2):
 def _check_grads(name, fn, ref_fn, inputs, dy, tol=3e-2):
     """Relative-error check of every input gradient against the reference, before timing."""
     leaves = [t for t in inputs if t.requires_grad]
-    got = torch.autograd.grad(fn(*inputs), leaves, dy)
-    want = torch.autograd.grad(ref_fn(*inputs), leaves, dy)
+    # fresh copies of dy: some implementations (e.g. Liger RMSNorm, in_place=True by default)
+    # overwrite the incoming gradient
+    fresh = (lambda: None) if dy is None else (lambda: dy.clone())
+    got = torch.autograd.grad(fn(*inputs), leaves, fresh())
+    want = torch.autograd.grad(ref_fn(*inputs), leaves, fresh())
     for i, (a, b) in enumerate(zip(got, want)):
         rel = ((a.float() - b.float()).norm() / b.float().norm()).item()
         assert rel < tol, f"{name}: grad {i} rel err {rel:.3e}"
