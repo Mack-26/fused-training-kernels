@@ -3,7 +3,7 @@ import torch
 
 from ftk import ops, reference
 
-BACKENDS = ["triton"]
+BACKENDS = ["triton", "cuda"]
 TOL = {torch.float32: dict(atol=1e-5, rtol=1e-5), torch.bfloat16: dict(atol=2e-2, rtol=2e-2)}
 
 
