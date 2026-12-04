@@ -1,0 +1,90 @@
+import pytest
+import torch
+
+from ftk import ops, reference
+
+TOL = {torch.float32: dict(atol=1e-4, rtol=1e-4), torch.bfloat16: dict(atol=3e-2, rtol=3e-2)}
+
+
+def _grads(fn, h, w, t):
+    h = h.detach().clone().requires_grad_(True)
+    w = w.detach().clone().requires_grad_(True)
+    loss = fn(h, w, t)
+    loss.backward()
+    return loss, h.grad, w.grad
+
+
+def _rel_err(a, b):
+    return ((a.float() - b.float()).norm() / b.float().norm()).item()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("chunk_size", [None, 100])
+def test_fused_ce_matches_reference(dtype, chunk_size):
+    torch.manual_seed(0)
+    N, H, V = 1024, 2048, 32000
+    h = torch.randn(N, H, device="cuda", dtype=dtype)
+    w = (torch.randn(V, H, device="cuda") * H**-0.5).to(dtype)
+    t = torch.randint(0, V, (N,), device="cuda")
+    t[::7] = -100
+    loss_r, dh_r, dw_r = _grads(reference.linear_cross_entropy, h, w, t)
+    loss, dh, dw = _grads(
+        lambda a, b, c: ops.fused_linear_cross_entropy(a, b, c, chunk_size=chunk_size), h, w, t)
+    torch.testing.assert_close(loss.float(), loss_r.float(), **TOL[dtype])
+    limit = 1e-4 if dtype == torch.float32 else 2e-2
+    assert _rel_err(dh, dh_r) < limit
+    assert _rel_err(dw, dw_r) < limit
+    assert dw.dtype == w.dtype and dh.dtype == h.dtype
+
+
+def test_ignore_index_full_chunk():
+    torch.manual_seed(0)
+    N, H, V = 512, 256, 1000
+    h = torch.randn(N, H, device="cuda")
+    w = torch.randn(V, H, device="cuda") * H**-0.5
+    t = torch.randint(0, V, (N,), device="cuda")
+    t[:128] = -100  # the whole first chunk is ignored
+    loss_r, dh_r, dw_r = _grads(reference.linear_cross_entropy, h, w, t)
+    loss, dh, dw = _grads(lambda a, b, c: ops.fused_linear_cross_entropy(a, b, c, chunk_size=128),
+                          h, w, t)
+    assert torch.isfinite(loss)
+    torch.testing.assert_close(loss, loss_r, atol=1e-4, rtol=1e-4)
+    assert dh[:128].abs().max().item() == 0.0
+    torch.testing.assert_close(dh, dh_r, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dw, dw_r, atol=1e-4, rtol=1e-4)
+
+
+def _peak_extra_mb(fn, h, w, t):
+    h = h.detach().clone().requires_grad_(True)
+    w = w.detach().clone().requires_grad_(True)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    fn(h, w, t).backward()
+    torch.cuda.synchronize()
+    return (torch.cuda.max_memory_allocated() - base) / 2**20
+
+
+def test_peak_memory_at_most_half_of_eager():
+    torch.manual_seed(0)
+    N, H, V = 8192, 2048, 128256
+    h = torch.randn(N, H, device="cuda", dtype=torch.bfloat16)
+    w = (torch.randn(V, H, device="cuda") * H**-0.5).to(torch.bfloat16)
+    t = torch.randint(0, V, (N,), device="cuda")
+    eager = _peak_extra_mb(reference.linear_cross_entropy, h, w, t)
+    fused = _peak_extra_mb(ops.fused_linear_cross_entropy, h, w, t)
+    assert fused < 0.5 * eager, (fused, eager)
+
+
+@pytest.mark.slow
+def test_large_vocab_many_tokens_no_overflow():
+    # N * V = 32768 * 128256 > 2^31: offsets must be 64-bit
+    torch.manual_seed(0)
+    N, H, V = 32768, 1024, 128256
+    h = torch.randn(N, H, device="cuda", dtype=torch.bfloat16)
+    w = (torch.randn(V, H, device="cuda") * H**-0.5).to(torch.bfloat16)
+    t = torch.randint(0, V, (N,), device="cuda")
+    loss = ops.fused_linear_cross_entropy(h, w, t)
+    ref = torch.stack([reference.linear_cross_entropy(h[i:i + 4096], w, t[i:i + 4096])
+                       for i in range(0, N, 4096)]).mean()
+    torch.testing.assert_close(loss.float(), ref.float(), atol=1e-2, rtol=1e-2)
