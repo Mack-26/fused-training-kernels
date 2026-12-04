@@ -161,6 +161,7 @@ std::vector<torch::Tensor> rmsnorm_fwd(torch::Tensor x, torch::Tensor w, double 
   FTK_CHECK(x);
   FTK_CHECK(w);
   TORCH_CHECK(x.dim() == 2 && w.size(0) == x.size(1), "x must be [N, H], w must be [H]");
+  TORCH_CHECK(w.scalar_type() == x.scalar_type(), "cuda rmsnorm needs weight dtype == x dtype");
   const int N = x.size(0), H = x.size(1);
   auto y = torch::empty_like(x);
   auto rstd = torch::empty({N}, x.options().dtype(torch::kFloat32));

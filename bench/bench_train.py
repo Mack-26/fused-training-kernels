@@ -5,7 +5,7 @@ torch.compile caches never leak between variants.
 
   python -m bench.bench_train                       # full sweep -> results/train_h100.json
   python -m bench.bench_train --one ours 8 0        # single measurement (used internally)
-  python -m bench.bench_train --parity 200          # loss curve: ours vs eager, same data
+  python -m bench.bench_train --parity 200          # loss curves: ours, ours_cuda vs eager
 """
 import argparse
 import json
@@ -71,9 +71,21 @@ def _sub(kernels, batch, compile_):
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
+def repeated(kernels, batch, compile_, n):
+    """Run a configuration n times (fresh process each) -> median row + spread."""
+    runs = [_sub(kernels, batch, compile_) for _ in range(n)]
+    ok = [r for r in runs if "tokens_per_s" in r]
+    if len(ok) < n:
+        return next(r for r in runs if "tokens_per_s" not in r)
+    tps = sorted(r["tokens_per_s"] for r in ok)
+    med = sorted(ok, key=lambda r: r["tokens_per_s"])[n // 2]
+    return dict(med, repeats=n, tokens_per_s_min=tps[0], tokens_per_s_max=tps[-1],
+                tokens_per_s_all=tps)
+
+
 def parity(steps: int) -> dict:
     curves = {}
-    for kernels in ("eager", "ours"):
+    for kernels in ("eager", "ours", "ours_cuda"):
         cfg, model, fwd, opt = build(kernels, False, seed=0)
         g = torch.Generator(device="cuda").manual_seed(123)
         losses = []
@@ -87,9 +99,10 @@ def parity(steps: int) -> dict:
         curves[kernels] = losses
         del model, opt, fwd
         torch.cuda.empty_cache()
-    diff = [abs(a - b) for a, b in zip(curves["eager"], curves["ours"])]
-    return dict(steps=steps, curves=curves, max_abs_diff=max(diff),
-                final=dict(eager=curves["eager"][-1], ours=curves["ours"][-1]))
+    diffs = {k: max(abs(a - b) for a, b in zip(curves["eager"], curves[k]))
+             for k in ("ours", "ours_cuda")}
+    return dict(steps=steps, curves=curves, max_abs_diff=diffs,
+                final={k: v[-1] for k, v in curves.items()})
 
 
 def main():
@@ -98,6 +111,7 @@ def main():
     ap.add_argument("--parity", type=int)
     ap.add_argument("--batches", default="2,4,8,12,16,24,32")
     ap.add_argument("--fixed-batch", type=int, default=4)
+    ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--variant", help="run one variant, e.g. ours:0 (kernels:compile)")
     ap.add_argument("--merge", action="store_true", help="merge results/train_part_*.json")
     args = ap.parse_args()
@@ -124,7 +138,7 @@ def main():
     if args.parity:
         res = parity(args.parity)
         write("parity_h100.json", {"env": env.capture(), **res})
-        print("max |loss_eager - loss_ours| over", res["steps"], "steps:", res["max_abs_diff"])
+        print("max per-step |loss - loss_eager| over", res["steps"], "steps:", res["max_abs_diff"])
         return
 
     variants = VARIANTS
@@ -134,7 +148,7 @@ def main():
     rows = []
     for kernels, comp in variants:
         # same batch for every variant: apples-to-apples throughput and memory
-        r = _sub(kernels, args.fixed_batch, comp)
+        r = repeated(kernels, args.fixed_batch, comp, args.repeats)
         r.update(kernels=kernels, compile=comp, mode="fixed_batch")
         rows.append(r)
         print(r, flush=True)
@@ -146,6 +160,7 @@ def main():
                 break
             best = r
         if best:
+            best = repeated(kernels, best["batch"], comp, args.repeats)
             best.update(mode="max_batch")
             rows.append(best)
             print(best, flush=True)

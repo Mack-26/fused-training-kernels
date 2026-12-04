@@ -68,3 +68,18 @@ def test_rope_on_views_of_projection_outputs():
 
     for a, b in zip(run(ops.apply_rope), run(reference.apply_rope)):
         torch.testing.assert_close(a, b, atol=1e-3, rtol=1e-4)
+
+
+def test_rope_backward_does_not_corrupt_shared_upstream_gradient():
+    # AddBackward hands the *same* gradient tensor to both branches; rotating it in place
+    # would hand the other branch an inverse-rotated gradient
+    torch.manual_seed(0)
+    cos, sin = _cos_sin(16, 64)
+    q0 = torch.randn(1, 16, 4, 64, device="cuda", requires_grad=True)
+    k0 = torch.randn(1, 16, 2, 64, device="cuda", requires_grad=True)
+    y = torch.randn(1, 16, 4, 64, device="cuda", requires_grad=True)
+    c = torch.randn(1, 16, 4, 64, device="cuda")
+    r = y * 1  # created before rope, so autograd runs rope's backward first
+    oq, _ = ops.apply_rope(q0 * 1, k0 * 1, cos, sin)
+    (((oq + r) * c).sum()).backward()
+    torch.testing.assert_close(y.grad, c)

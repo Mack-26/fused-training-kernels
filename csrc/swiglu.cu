@@ -69,7 +69,10 @@ static int grid_for(int64_t n, int vec, int threads) {
   }()
 
 torch::Tensor swiglu_fwd(torch::Tensor g, torch::Tensor u) {
-  TORCH_CHECK(g.is_cuda() && g.is_contiguous() && u.is_contiguous() && g.sizes() == u.sizes());
+  TORCH_CHECK(g.is_cuda() && u.device() == g.device(), "gate/up must be on the same CUDA device");
+  TORCH_CHECK(g.is_contiguous() && u.is_contiguous(), "gate/up must be contiguous");
+  TORCH_CHECK(g.sizes() == u.sizes() && g.scalar_type() == u.scalar_type(),
+              "gate/up must have the same shape and dtype");
   auto y = torch::empty_like(g);
   const int64_t n = g.numel();
   if (n == 0) return y;
@@ -86,7 +89,13 @@ torch::Tensor swiglu_fwd(torch::Tensor g, torch::Tensor u) {
 }
 
 std::vector<torch::Tensor> swiglu_bwd(torch::Tensor dy, torch::Tensor g, torch::Tensor u) {
-  TORCH_CHECK(dy.is_contiguous() && g.is_contiguous() && u.is_contiguous());
+  TORCH_CHECK(g.is_cuda() && u.device() == g.device() && dy.device() == g.device(),
+              "dy/gate/up must be on the same CUDA device");
+  TORCH_CHECK(dy.is_contiguous() && g.is_contiguous() && u.is_contiguous(),
+              "dy/gate/up must be contiguous");
+  TORCH_CHECK(dy.sizes() == g.sizes() && g.sizes() == u.sizes() &&
+                  dy.scalar_type() == g.scalar_type() && u.scalar_type() == g.scalar_type(),
+              "dy/gate/up must have the same shape and dtype");
   auto dg = torch::empty_like(g);
   auto du = torch::empty_like(u);
   const int64_t n = g.numel();

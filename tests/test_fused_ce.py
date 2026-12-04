@@ -77,17 +77,35 @@ def test_peak_memory_at_most_half_of_eager():
 
 
 @pytest.mark.slow
-def test_large_vocab_many_tokens_no_overflow():
-    # N * V = 32768 * 128256 > 2^31: offsets must be 64-bit
+def test_single_chunk_beyond_int32_offsets():
+    # one chunk holding all 32768 x 128256 logits (> 2^31 elements) in a single CE-kernel
+    # launch: row offsets inside the kernel must be 64-bit. Compared against default chunking
+    # (whose chunks stay below 2^31 and are checked against the reference elsewhere).
     torch.manual_seed(0)
-    N, H, V = 32768, 1024, 128256
+    N, H, V = 32768, 256, 128256
+    assert N * V > 2**31
     h = torch.randn(N, H, device="cuda", dtype=torch.bfloat16)
     w = (torch.randn(V, H, device="cuda") * H**-0.5).to(torch.bfloat16)
     t = torch.randint(0, V, (N,), device="cuda")
+    loss_1, dh_1, dw_1 = _grads(
+        lambda a, b, c: ops.fused_linear_cross_entropy(a, b, c, chunk_size=N), h, w, t)
+    loss_c, dh_c, dw_c = _grads(ops.fused_linear_cross_entropy, h, w, t)
+    torch.testing.assert_close(loss_1, loss_c, atol=1e-3, rtol=1e-3)
+    assert _rel_err(dh_1, dh_c) < 1e-2
+    # the last rows live beyond element 2^31 of the logits buffer
+    assert _rel_err(dh_1[-64:], dh_c[-64:]) < 1e-2
+    assert _rel_err(dw_1, dw_c) < 2e-2
+
+
+def test_all_targets_ignored_gives_zero_loss_and_grads():
+    # PyTorch returns NaN here (0/0); we return 0 so a fully padded micro-batch is a no-op
+    h = torch.randn(64, 32, device="cuda", requires_grad=True)
+    w = torch.randn(100, 32, device="cuda", requires_grad=True)
+    t = torch.full((64,), -100, device="cuda")
     loss = ops.fused_linear_cross_entropy(h, w, t)
-    ref = torch.stack([reference.linear_cross_entropy(h[i:i + 4096], w, t[i:i + 4096])
-                       for i in range(0, N, 4096)]).mean()
-    torch.testing.assert_close(loss.float(), ref.float(), atol=1e-2, rtol=1e-2)
+    loss.backward()
+    assert loss.item() == 0.0
+    assert h.grad.abs().max().item() == 0.0 and w.grad.abs().max().item() == 0.0
 
 
 def test_default_chunk_keeps_weight_grad_gemm_large():

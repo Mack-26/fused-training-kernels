@@ -2,7 +2,7 @@
 
 `kernels` selects the implementation of the memory-bound ops; everything else (GEMMs,
 SDPA attention, optimizer) is identical across variants:
-  eager      plain PyTorch (ftk.reference), full logits + F.cross_entropy
+  eager      plain PyTorch as in HF Llama (ftk.reference), full logits + F.cross_entropy
   ours       ftk Triton kernels (RMSNorm, SwiGLU, RoPE, fused linear-CE)
   ours_cuda  same, but RMSNorm and SwiGLU use the hand-written CUDA C++ kernels
   liger      Liger-Kernel's equivalents (external baseline)
@@ -63,7 +63,7 @@ class _Ops:
     def rope(self, q, k_, cos, sin):
         """q: [B,S,Hq,D], k: [B,S,Hk,D]; cos/sin [S, D/2]. Returns tensors in [B,S,H,D]."""
         if self.kernels == "eager":
-            return reference.apply_rope(q, k_, cos, sin)
+            return reference.apply_rope_hf(q, k_, cos, sin)
         if self.kernels == "liger":
             # Liger expects [B,H,S,D] and full-width [1,S,D] cos/sin
             c = torch.cat([cos, cos], -1)[None].to(q.dtype)

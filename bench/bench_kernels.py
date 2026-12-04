@@ -36,6 +36,16 @@ def _check(name, out, ref, atol=3e-2, rtol=3e-2):
                                msg=lambda m: f"{name}: {m}")
 
 
+def _check_grads(name, fn, ref_fn, inputs, dy, tol=3e-2):
+    """Relative-error check of every input gradient against the reference, before timing."""
+    leaves = [t for t in inputs if t.requires_grad]
+    got = torch.autograd.grad(fn(*inputs), leaves, dy)
+    want = torch.autograd.grad(ref_fn(*inputs), leaves, dy)
+    for i, (a, b) in enumerate(zip(got, want)):
+        rel = ((a.float() - b.float()).norm() / b.float().norm()).item()
+        assert rel < tol, f"{name}: grad {i} rel err {rel:.3e}"
+
+
 def bench_rmsnorm(rows, lf, tokens_list, H=4096):
     impls = {
         "eager": reference.rmsnorm,
@@ -52,6 +62,7 @@ def bench_rmsnorm(rows, lf, tokens_list, H=4096):
         ref = reference.rmsnorm(x, w)
         for name, fn in impls.items():
             _check(f"rmsnorm/{name}", fn(x, w), ref)
+            _check_grads(f"rmsnorm/{name}", fn, reference.rmsnorm, (x, w), dy)
             for bwd in (False, True):
                 run = _fwd_bwd(fn, (x, w), dy) if bwd else (lambda: fn(x, w))
                 ms = time_ms(run)
@@ -77,6 +88,7 @@ def bench_swiglu(rows, lf, tokens_list, I=14336):
         ref = reference.swiglu(g, u)
         for name, fn in impls.items():
             _check(f"swiglu/{name}", fn(g, u), ref)
+            _check_grads(f"swiglu/{name}", fn, reference.swiglu, (g, u), dy)
             for bwd in (False, True):
                 run = _fwd_bwd(fn, (g, u), dy) if bwd else (lambda: fn(g, u))
                 ms = time_ms(run)
@@ -96,8 +108,8 @@ def bench_rope(rows, lf, tokens_list, Hq=32, Hk=8, D=128, S=2048):
         cos, sin = ang.cos(), ang.sin()
         rq, rk = reference.apply_rope(q, k, cos, sin)
         impls = {
-            "eager": lambda: reference.apply_rope(q, k, cos, sin),
-            "compile": (lambda f: lambda: f(q, k, cos, sin))(torch.compile(reference.apply_rope)),
+            "eager": lambda: reference.apply_rope_hf(q, k, cos, sin),
+            "compile": (lambda f: lambda: f(q, k, cos, sin))(torch.compile(reference.apply_rope_hf)),
             # in place: applying it repeatedly keeps rotating the same buffers, which costs the
             # same memory traffic as a fresh application
             "triton": lambda: ops.apply_rope(q2, k2, cos, sin),
@@ -105,16 +117,19 @@ def bench_rope(rows, lf, tokens_list, Hq=32, Hk=8, D=128, S=2048):
         if lf:
             c2 = torch.cat([cos, cos], -1)[None].to(DT)
             s2 = torch.cat([sin, sin], -1)[None].to(DT)
-            qt, kt = q.transpose(1, 2).contiguous(), k.transpose(1, 2).contiguous()
+            # [B, H, S, D] views of the [B, S, H, D] tensors, exactly as a model passes them
+            qt, kt = q.clone().transpose(1, 2), k.clone().transpose(1, 2)
             impls["liger"] = lambda: lf.liger_rope(qt, kt, c2, s2)
         q2, k2 = q.clone(), k.clone()
         oq, ok = ops.apply_rope(q2.clone(), k2.clone(), cos, sin)
         _check("rope/triton", oq, rq)
         _check("rope/triton-k", ok, rk)
+        oq, _ = impls["eager"]()
+        _check("rope/eager", oq, rq)
         oq, _ = impls["compile"]()
         _check("rope/compile", oq, rq)
         if lf:
-            oq, _ = impls["liger"]()
+            oq, _ = lf.liger_rope(q.clone().transpose(1, 2), k.clone().transpose(1, 2), c2, s2)
             _check("rope/liger", oq.transpose(1, 2), rq)
         for name, fn in impls.items():
             ms = time_ms(fn)
@@ -141,6 +156,8 @@ def bench_fused_ce(rows, lf, tokens_list, H=4096, V=128256):
         ref = eager(h, w, t)
         for name, fn in impls.items():
             _check(f"fused_ce/{name}", fn(h, w, t), ref, atol=2e-2, rtol=2e-2)
+            _check_grads(f"fused_ce/{name}", lambda a, b, fn=fn: fn(a, b, t),
+                         lambda a, b: eager(a, b, t), (h, w), None)
 
             def run(fn=fn):
                 loss = fn(h, w, t)

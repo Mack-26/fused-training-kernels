@@ -36,3 +36,16 @@ def apply_rope(q, k, cos, sin):
 def linear_cross_entropy(h, w, target, ignore_index: int = -100):
     logits = (h @ w.T).to(_acc(h))
     return F.cross_entropy(logits, target, ignore_index=ignore_index)
+
+
+def apply_rope_hf(q, k, cos, sin):
+    """Eager RoPE as written in HF transformers' Llama: computed in the input dtype with
+    full-width cos/sin. Used as the eager *baseline* (the fp32 apply_rope above is the oracle)."""
+    c = torch.cat([cos, cos], -1)[None, :, None, :].to(q.dtype)
+    s = torch.cat([sin, sin], -1)[None, :, None, :].to(q.dtype)
+
+    def rot(x):
+        half = x.shape[-1] // 2
+        return torch.cat([-x[..., half:], x[..., :half]], dim=-1)
+
+    return q * c + rot(q) * s, k * c + rot(k) * s

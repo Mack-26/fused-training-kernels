@@ -70,6 +70,8 @@ def rmsnorm_fwd(x: torch.Tensor, w: torch.Tensor, eps: float):
     block = triton.next_power_of_2(H)
     y = torch.empty_like(x)
     rstd = torch.empty(N, device=x.device, dtype=torch.float32)
+    if N == 0:
+        return y, rstd
     _rmsnorm_fwd_kernel[(N,)](x, w, y, rstd, x.stride(0), y.stride(0), H, eps,
                               BLOCK=block, num_warps=_num_warps(block))
     return y, rstd
@@ -78,6 +80,8 @@ def rmsnorm_fwd(x: torch.Tensor, w: torch.Tensor, eps: float):
 def rmsnorm_bwd(dy: torch.Tensor, x: torch.Tensor, w: torch.Tensor, rstd: torch.Tensor):
     """dy, x: contiguous [N, H]. Returns (dx [N, H], dw [H] in w.dtype)."""
     N, H = x.shape
+    if N == 0:
+        return torch.empty_like(x), torch.zeros_like(w)
     block = triton.next_power_of_2(H)
     sms = _sm_count(x.device.index if x.device.index is not None else torch.cuda.current_device())
     grid = max(1, min(N, 2 * sms))

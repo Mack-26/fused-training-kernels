@@ -86,19 +86,18 @@ def swiglu(gate: torch.Tensor, up: torch.Tensor, backend: str = "triton") -> tor
 class _RoPEFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, cos, sin):
-        from ftk.triton.rope import rope_
-        rope_(x, cos, sin)
+        from ftk.triton.rope import rope
+        rope(x, cos, sin, out=x)  # in place: no new activation tensor
         ctx.mark_dirty(x)
         ctx.save_for_backward(cos, sin)
         return x
 
     @staticmethod
     def backward(ctx, dx):
-        from ftk.triton.rope import rope_
+        from ftk.triton.rope import rope
         cos, sin = ctx.saved_tensors
-        dx = dx.contiguous()
-        rope_(dx, cos, sin, inverse=True)
-        return dx, None, None
+        # out of place: autograd may share `dx` with other branches of the graph
+        return rope(dx.contiguous(), cos, sin, inverse=True), None, None
 
 
 def apply_rope(q, k, cos, sin):

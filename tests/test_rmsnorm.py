@@ -69,3 +69,12 @@ def test_rmsnorm_module():
     m = ops.RMSNorm(512).cuda()
     x = torch.randn(3, 512, device="cuda")
     torch.testing.assert_close(m(x), reference.rmsnorm(x, m.weight), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_rmsnorm_zero_rows(backend):
+    x = torch.randn(0, 512, device="cuda", requires_grad=True)
+    w = torch.randn(512, device="cuda", requires_grad=True)
+    y = ops.rmsnorm(x, w, backend=backend)
+    y.sum().backward()
+    assert y.shape == (0, 512) and w.grad.abs().max().item() == 0.0
