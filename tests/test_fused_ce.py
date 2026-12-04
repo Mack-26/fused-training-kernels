@@ -88,3 +88,36 @@ def test_large_vocab_many_tokens_no_overflow():
     ref = torch.stack([reference.linear_cross_entropy(h[i:i + 4096], w, t[i:i + 4096])
                        for i in range(0, N, 4096)]).mean()
     torch.testing.assert_close(loss.float(), ref.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_default_chunk_keeps_weight_grad_gemm_large():
+    # every chunk re-reads and re-writes the whole [V, H] weight-gradient accumulator, so the
+    # chunk must be large enough that this traffic does not dominate (measured on H100:
+    # 128-row chunks made the dW GEMMs 10x slower than 2048-row chunks at V=128256, H=4096)
+    from ftk.fused_linear_ce import default_chunk_size
+    assert default_chunk_size(16384, 4096, 128256) == 2048
+    assert default_chunk_size(1000, 2048, 32000) == 1024   # never larger than needed for N
+    assert default_chunk_size(65536, 8192, 256000) >= 1024
+
+
+def test_upstream_gradient_scales_grads():
+    torch.manual_seed(0)
+    h = torch.randn(256, 128, device="cuda")
+    w = torch.randn(500, 128, device="cuda") * 128**-0.5
+    t = torch.randint(0, 500, (256,), device="cuda")
+    _, dh_r, dw_r = _grads(lambda a, b, c: 3.0 * reference.linear_cross_entropy(a, b, c), h, w, t)
+    _, dh, dw = _grads(lambda a, b, c: 3.0 * ops.fused_linear_cross_entropy(a, b, c), h, w, t)
+    torch.testing.assert_close(dh, dh_r, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dw, dw_r, atol=1e-4, rtol=1e-4)
+
+
+def test_few_chunks_skip_fp32_weight_grad_accumulator():
+    # with <= 4 chunks the weight gradient is accumulated directly in bf16 (cuBLAS accumulates
+    # each chunk's GEMM in fp32 internally); the [V, H] fp32 buffer must not be allocated
+    torch.manual_seed(0)
+    N, H, V = 4096, 4096, 128256
+    h = torch.randn(N, H, device="cuda", dtype=torch.bfloat16)
+    w = (torch.randn(V, H, device="cuda") * H**-0.5).to(torch.bfloat16)
+    t = torch.randint(0, V, (N,), device="cuda")
+    fp32_accum_mb = V * H * 4 / 2**20
+    assert _peak_extra_mb(ops.fused_linear_cross_entropy, h, w, t) < fp32_accum_mb

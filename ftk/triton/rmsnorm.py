@@ -8,9 +8,16 @@ of rows. dx is written per row; dweight = sum_rows(dy * x_hat) is accumulated in
 registers, written once per program as a partial row, and the small [grid, H] partial buffer
 is reduced at the end. This avoids atomics and keeps the bf16 weight gradient exact to fp32.
 """
+import functools
+
 import torch
 import triton
 import triton.language as tl
+
+
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 def _num_warps(block: int) -> int:
@@ -72,7 +79,7 @@ def rmsnorm_bwd(dy: torch.Tensor, x: torch.Tensor, w: torch.Tensor, rstd: torch.
     """dy, x: contiguous [N, H]. Returns (dx [N, H], dw [H] in w.dtype)."""
     N, H = x.shape
     block = triton.next_power_of_2(H)
-    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    sms = _sm_count(x.device.index if x.device.index is not None else torch.cuda.current_device())
     grid = max(1, min(N, 2 * sms))
     rows_per_prog = triton.cdiv(N, grid)
     grid = triton.cdiv(N, rows_per_prog)

@@ -11,11 +11,20 @@ import torch
 from ftk.triton.cross_entropy import cross_entropy_fwd_bwd_
 
 
+# Above this many chunks, low-precision inputs accumulate the weight gradient in fp32.
+MAX_LOWP_ACCUM_CHUNKS = 4
+
+# Target logits-chunk size in elements (2^28 = 512 MiB in bf16).
+CHUNK_ELEMS = 1 << 28
+
+
 def default_chunk_size(N: int, H: int, V: int) -> int:
-    # size the logits chunk to roughly the size of the hidden-states tensor
-    n_chunks = max(1, -(-V // H))
-    c = max(1, -(-N // n_chunks))
-    return 1 << (c - 1).bit_length()
+    """Rows per chunk. Each chunk costs one read-modify-write of the full [V, H] fp32
+    weight-gradient accumulator, so chunks must be large: sizing chunks to the hidden-state
+    tensor (c ~ N*H/V rows, 128 rows at V=128256) made the dW GEMMs ~10x slower on H100.
+    Instead, take the largest power of two with c*V <= 2^28, capped at what N needs."""
+    c = 1 << max(0, (CHUNK_ELEMS // V).bit_length() - 1)
+    return max(1, min(c, 1 << (N - 1).bit_length()))
 
 
 class FusedLinearCrossEntropy(torch.autograd.Function):
@@ -30,8 +39,14 @@ class FusedLinearCrossEntropy(torch.autograd.Function):
         scale = (1.0 / n_valid.clamp(min=1).float()).reshape(1)
 
         grad_hidden = torch.empty_like(hidden)
-        # weight gradient accumulated in fp32 across chunks
-        grad_weight = torch.zeros(V, H, device=hidden.device, dtype=torch.float32)
+        # Weight-gradient accumulator. cuBLAS accumulates each chunk's GEMM in fp32
+        # internally; across chunks we add in fp32 only when there are many chunks. With few
+        # chunks the extra bf16 roundings are below bf16 noise and skipping the [V, H] fp32
+        # buffer saves 4*V*H bytes (2 GiB for V=128256, H=4096).
+        n_chunks = -(-N // c)
+        acc_fp32 = hidden.dtype != torch.float32 and n_chunks > MAX_LOWP_ACCUM_CHUNKS
+        grad_weight = torch.zeros(V, H, device=hidden.device,
+                                  dtype=torch.float32 if acc_fp32 else weight.dtype)
         losses = torch.empty(N, device=hidden.device, dtype=torch.float32)
         buf = torch.empty(min(c, N), V, device=hidden.device, dtype=hidden.dtype)
         for s in range(0, N, c):
@@ -40,18 +55,23 @@ class FusedLinearCrossEntropy(torch.autograd.Function):
             logits = torch.matmul(hc, weight.t(), out=buf[: e - s])
             losses[s:e] = cross_entropy_fwd_bwd_(logits, target[s:e], scale, ignore_index)
             torch.matmul(logits, weight, out=grad_hidden[s:e])
-            if hidden.dtype == torch.float32:
+            if not acc_fp32:
                 grad_weight.addmm_(logits.t(), hc)
             else:
                 # bf16 GEMM inputs, fp32 accumulator read and written in place (no temp)
                 torch.addmm(grad_weight, logits.t(), hc, out_dtype=torch.float32, out=grad_weight)
+        del buf
+        # cast once and free the fp32 accumulator before returning, so it never coexists
+        # with the rest of the backward pass
+        grad_weight = grad_weight.to(weight.dtype)
         ctx.save_for_backward(grad_hidden, grad_weight)
-        ctx.weight_dtype = weight.dtype
         return losses.sum() * scale[0]
 
     @staticmethod
     def backward(ctx, grad_out):
         grad_hidden, grad_weight = ctx.saved_tensors
-        grad_hidden = grad_hidden * grad_out.to(grad_hidden.dtype)
-        grad_weight = (grad_weight * grad_out).to(ctx.weight_dtype)
+        # in place on our own saved buffers (no new allocation, no host sync); a second
+        # backward through the same graph is unsupported, as with other fused-CE kernels
+        grad_hidden.mul_(grad_out.to(grad_hidden.dtype))
+        grad_weight.mul_(grad_out.to(grad_weight.dtype))
         return grad_hidden, grad_weight, None, None, None
