@@ -23,6 +23,8 @@ def capture() -> dict:
         "triton": triton.__version__,
         "cuda": torch.version.cuda,
         "git_commit": _cmd(["git", "rev-parse", "--short", "HEAD"]),
-        "git_dirty": _cmd(["git", "status", "--porcelain", "--untracked-files=no"]) not in ("",),
+        # source changes only: results/ is rewritten by the benchmarks themselves
+        "git_dirty": _cmd(["git", "status", "--porcelain", "--untracked-files=no", "--", ".",
+                           ":!results"]) != "",
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
     }

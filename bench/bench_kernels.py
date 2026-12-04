@@ -24,9 +24,13 @@ def _liger():
         return None
 
 
-def _fwd_bwd(fn, inputs, dy):
-    dy = dy.clone()  # private copy per implementation (some overwrite it in place)
+def _own(*ts):
+    """Private copies for one implementation: Liger overwrites dy (RMSNorm, in_place=True) and
+    its SwiGLU backward writes gradients into the saved inputs, so nothing may be shared."""
+    return tuple(t.detach().clone().requires_grad_(t.requires_grad) for t in ts)
 
+
+def _fwd_bwd(fn, inputs, dy):
     def run():
         y = fn(*inputs)
         torch.autograd.grad(y, [t for t in inputs if t.requires_grad], dy)
@@ -39,13 +43,13 @@ def _check(name, out, ref, atol=3e-2, rtol=3e-2):
 
 
 def _check_grads(name, fn, ref_fn, inputs, dy, tol=3e-2):
-    """Relative-error check of every input gradient against the reference, before timing."""
-    leaves = [t for t in inputs if t.requires_grad]
-    # fresh copies of dy: some implementations (e.g. Liger RMSNorm, in_place=True by default)
-    # overwrite the incoming gradient
-    fresh = (lambda: None) if dy is None else (lambda: dy.clone())
-    got = torch.autograd.grad(fn(*inputs), leaves, fresh())
-    want = torch.autograd.grad(ref_fn(*inputs), leaves, fresh())
+    """Relative-error check of every input gradient against the reference, before timing.
+    Uses private copies of all tensors, so in-place implementations can't corrupt them."""
+    ins, ref_in = _own(*inputs), _own(*inputs)
+    g_dy = None if dy is None else dy.clone()
+    r_dy = None if dy is None else dy.clone()
+    got = torch.autograd.grad(fn(*ins), [t for t in ins if t.requires_grad], g_dy)
+    want = torch.autograd.grad(ref_fn(*ref_in), [t for t in ref_in if t.requires_grad], r_dy)
     for i, (a, b) in enumerate(zip(got, want)):
         rel = ((a.float() - b.float()).norm() / b.float().norm()).item()
         assert rel < tol, f"{name}: grad {i} rel err {rel:.3e}"
@@ -66,10 +70,11 @@ def bench_rmsnorm(rows, lf, tokens_list, H=4096):
         dy = torch.randn(N, H, device="cuda", dtype=DT)
         ref = reference.rmsnorm(x, w)
         for name, fn in impls.items():
-            _check(f"rmsnorm/{name}", fn(x, w), ref)
+            _check(f"rmsnorm/{name}", fn(*_own(x, w)), ref)
             _check_grads(f"rmsnorm/{name}", fn, reference.rmsnorm, (x, w), dy)
+            xi, wi, dyi = _own(x, w, dy)
             for bwd in (False, True):
-                run = _fwd_bwd(fn, (x, w), dy) if bwd else (lambda: fn(x, w))
+                run = _fwd_bwd(fn, (xi, wi), dyi) if bwd else (lambda: fn(xi, wi))
                 ms = time_ms(run)
                 gbps = bytes_rmsnorm(N, H, B, bwd) / ms / 1e6
                 rows.append(dict(op="rmsnorm", pass_="fwd+bwd" if bwd else "fwd", shape=[N, H],
@@ -92,10 +97,11 @@ def bench_swiglu(rows, lf, tokens_list, I=14336):
         dy = torch.randn(N, I, device="cuda", dtype=DT)
         ref = reference.swiglu(g, u)
         for name, fn in impls.items():
-            _check(f"swiglu/{name}", fn(g, u), ref)
+            _check(f"swiglu/{name}", fn(*_own(g, u)), ref)
             _check_grads(f"swiglu/{name}", fn, reference.swiglu, (g, u), dy)
+            gi, ui, dyi = _own(g, u, dy)
             for bwd in (False, True):
-                run = _fwd_bwd(fn, (g, u), dy) if bwd else (lambda: fn(g, u))
+                run = _fwd_bwd(fn, (gi, ui), dyi) if bwd else (lambda: fn(gi, ui))
                 ms = time_ms(run)
                 gbps = bytes_swiglu(N * I, B, bwd) / ms / 1e6
                 rows.append(dict(op="swiglu", pass_="fwd+bwd" if bwd else "fwd", shape=[N, I],
@@ -160,13 +166,15 @@ def bench_fused_ce(rows, lf, tokens_list, H=4096, V=128256):
         t = torch.randint(0, V, (N,), device="cuda")
         ref = eager(h, w, t)
         for name, fn in impls.items():
-            _check(f"fused_ce/{name}", fn(h, w, t), ref, atol=2e-2, rtol=2e-2)
+            _check(f"fused_ce/{name}", fn(*_own(h, w), t), ref, atol=2e-2, rtol=2e-2)
             _check_grads(f"fused_ce/{name}", lambda a, b, fn=fn: fn(a, b, t),
                          lambda a, b: eager(a, b, t), (h, w), None)
 
-            def run(fn=fn):
-                loss = fn(h, w, t)
-                torch.autograd.grad(loss, [h, w])
+            hi, wi = _own(h, w)
+
+            def run(fn=fn, hi=hi, wi=wi):
+                loss = fn(hi, wi, t)
+                torch.autograd.grad(loss, [hi, wi])
 
             ms = time_ms(run)
             mem = peak_mem_mb(run)
