@@ -15,27 +15,33 @@ def kernels_table():
         if not sub:
             continue
         out.append(f"\n**{op}** (bf16)\n")
-        out.append("| shape | pass | impl | time (ms) | GB/s | % of HBM peak | speedup vs eager |")
-        out.append("|---|---|---|---:|---:|---:|---:|")
+        out.append("| shape | pass | impl | wall (ms) | GPU time (ms) | GB/s | % of HBM peak | GPU-time speedup vs eager |")
+        out.append("|---|---|---|---:|---:|---:|---:|---:|")
         for shape in sorted({tuple(r["shape"]) for r in sub}):
             for p in ("fwd", "fwd+bwd"):
                 grp = [r for r in sub if tuple(r["shape"]) == shape and r["pass"] == p]
                 if not grp:
                     continue
-                eager = next(r["ms"] for r in grp if r["impl"] == "eager")
+                t = lambda r: r.get("graph_ms") or r["ms"]
+                eager = next(t(r) for r in grp if r["impl"] == "eager")
+                best = max(r["pct_peak"] for r in grp)
                 for r in grp:
-                    out.append(f"| {list(shape)} | {p} | {r['impl']} | {r['ms']:.3f} | "
-                               f"{r['gbps']:.0f} | {r['pct_peak']:.1f}% | {eager / r['ms']:.2f}x |")
+                    pct = f"{r['pct_peak']:.1f}%"
+                    pct = f"**{pct}**" if r["pct_peak"] == best else pct
+                    gms = f"{r['graph_ms']:.3f}" if r.get("graph_ms") else "–"
+                    out.append(f"| {list(shape)} | {p} | {r['impl']} | {r['ms']:.3f} | {gms} | "
+                               f"{r['gbps']:.0f} | {pct} | {eager / t(r):.2f}x |")
     sub = [r for r in rows if r["op"] == "linear_cross_entropy"]
     if sub:
         out.append("\n**fused linear + cross-entropy** (bf16, fwd+bwd, H=4096, V=128256)\n")
-        out.append("| tokens | impl | time (ms) | peak extra memory (MB) | memory vs eager |")
-        out.append("|---:|---|---:|---:|---:|")
+        out.append("| tokens | impl | time (ms, median of 5 interleaved) | range | peak extra memory (MB) | memory vs eager |")
+        out.append("|---:|---|---:|---:|---:|---:|")
         for N in sorted({r["shape"][0] for r in sub}):
             grp = [r for r in sub if r["shape"][0] == N]
             em = next(r["peak_mem_mb"] for r in grp if r["impl"] == "eager")
             for r in grp:
-                out.append(f"| {N} | {r['impl']} | {r['ms']:.2f} | {r['peak_mem_mb']:.0f} | "
+                rng = f"{r['ms_min']:.1f}–{r['ms_max']:.1f}" if "ms_min" in r else "–"
+                out.append(f"| {N} | {r['impl']} | {r['ms']:.2f} | {rng} | {r['peak_mem_mb']:.0f} | "
                            f"{r['peak_mem_mb'] / em:.2f}x |")
     return "\n".join(out), d["env"]
 

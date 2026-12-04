@@ -1,0 +1,82 @@
+{
+  "env": {
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "driver": "580.159.03",
+    "torch": "2.9.1+cu128",
+    "triton": "3.5.1",
+    "cuda": "12.8",
+    "git_commit": "038e68d",
+    "git_dirty": false,
+    "timestamp": "2026-12-04T17:14:23"
+  },
+  "rows": [
+    {
+      "ablation": "fused_ce_chunk_size",
+      "variant": "liger_style",
+      "chunk_rows": 128,
+      "shape": [
+        4096,
+        4096,
+        128256
+      ],
+      "ms": 95.10921478271484,
+      "peak_mem_mb": 3070.0166015625
+    },
+    {
+      "ablation": "fused_ce_chunk_size",
+      "variant": "ftk_default",
+      "chunk_rows": 2048,
+      "shape": [
+        4096,
+        4096,
+        128256
+      ],
+      "ms": 20.399072647094727,
+      "peak_mem_mb": 1535.0244140625
+    },
+    {
+      "ablation": "cuda_rmsnorm_fwd_bwd",
+      "variant": "v1_two_pass_smem",
+      "shape": [
+        4096,
+        4096
+      ],
+      "ms": 0.10576000064611435,
+      "gbps": 1586.58032313623,
+      "pct_peak": 47.360606660782985
+    },
+    {
+      "ablation": "cuda_rmsnorm_fwd_bwd",
+      "variant": "v2_register_cached",
+      "shape": [
+        4096,
+        4096
+      ],
+      "ms": 0.0926079973578453,
+      "gbps": 1811.9032997940656,
+      "pct_peak": 54.08666566549449
+    },
+    {
+      "ablation": "cuda_rmsnorm_fwd_bwd",
+      "variant": "v1_two_pass_smem",
+      "shape": [
+        16384,
+        4096
+      ],
+      "ms": 0.32396799325942993,
+      "gbps": 2071.5417262302826,
+      "pct_peak": 61.8370664546353
+    },
+    {
+      "ablation": "cuda_rmsnorm_fwd_bwd",
+      "variant": "v2_register_cached",
+      "shape": [
+        16384,
+        4096
+      ],
+      "ms": 0.26838400959968567,
+      "gbps": 2500.5707940685975,
+      "pct_peak": 74.64390430055515
+    }
+  ]
+}
