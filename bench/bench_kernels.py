@@ -8,11 +8,12 @@ import argparse
 import torch
 import torch.nn.functional as F
 
-from bench.common import (H100_PEAK_GBPS, bytes_rmsnorm, bytes_rope, bytes_swiglu, peak_mem_mb,
-                          time_ms, write)
+from bench.common import (H100_PEAK_GBPS, bytes_rmsnorm, bytes_rope, bytes_swiglu, graph_ms,
+                          peak_mem_mb, time_ms, write)
 from ftk import env, ops, reference
 
 DT = torch.bfloat16
+CE_ROUNDS = 5
 B = 2  # bytes per bf16 element
 
 
@@ -55,6 +56,14 @@ def _check_grads(name, fn, ref_fn, inputs, dy, tol=3e-2):
         assert rel < tol, f"{name}: grad {i} rel err {rel:.3e}"
 
 
+def _bw_row(op, pass_, shape, impl, run, nbytes):
+    ms, gms = time_ms(run), graph_ms(run)
+    t = gms if gms is not None else ms
+    gbps = nbytes / t / 1e6
+    return dict(op=op, pass_=pass_, shape=shape, dtype="bf16", impl=impl, ms=ms, graph_ms=gms,
+                gbps=gbps, pct_peak=100 * gbps / H100_PEAK_GBPS)
+
+
 def bench_rmsnorm(rows, lf, tokens_list, H=4096):
     impls = {
         "eager": reference.rmsnorm,
@@ -75,11 +84,8 @@ def bench_rmsnorm(rows, lf, tokens_list, H=4096):
             xi, wi, dyi = _own(x, w, dy)
             for bwd in (False, True):
                 run = _fwd_bwd(fn, (xi, wi), dyi) if bwd else (lambda: fn(xi, wi))
-                ms = time_ms(run)
-                gbps = bytes_rmsnorm(N, H, B, bwd) / ms / 1e6
-                rows.append(dict(op="rmsnorm", pass_="fwd+bwd" if bwd else "fwd", shape=[N, H],
-                                 dtype="bf16", impl=name, ms=ms, gbps=gbps,
-                                 pct_peak=100 * gbps / H100_PEAK_GBPS))
+                rows.append(_bw_row("rmsnorm", "fwd+bwd" if bwd else "fwd", [N, H], name, run,
+                                    bytes_rmsnorm(N, H, B, bwd)))
 
 
 def bench_swiglu(rows, lf, tokens_list, I=14336):
@@ -102,11 +108,8 @@ def bench_swiglu(rows, lf, tokens_list, I=14336):
             gi, ui, dyi = _own(g, u, dy)
             for bwd in (False, True):
                 run = _fwd_bwd(fn, (gi, ui), dyi) if bwd else (lambda: fn(gi, ui))
-                ms = time_ms(run)
-                gbps = bytes_swiglu(N * I, B, bwd) / ms / 1e6
-                rows.append(dict(op="swiglu", pass_="fwd+bwd" if bwd else "fwd", shape=[N, I],
-                                 dtype="bf16", impl=name, ms=ms, gbps=gbps,
-                                 pct_peak=100 * gbps / H100_PEAK_GBPS))
+                rows.append(_bw_row("swiglu", "fwd+bwd" if bwd else "fwd", [N, I], name, run,
+                                    bytes_swiglu(N * I, B, bwd)))
 
 
 def bench_rope(rows, lf, tokens_list, Hq=32, Hk=8, D=128, S=2048):
@@ -143,10 +146,8 @@ def bench_rope(rows, lf, tokens_list, Hq=32, Hk=8, D=128, S=2048):
             oq, _ = lf.liger_rope(q.clone().transpose(1, 2), k.clone().transpose(1, 2), c2, s2)
             _check("rope/liger", oq.transpose(1, 2), rq)
         for name, fn in impls.items():
-            ms = time_ms(fn)
-            gbps = bytes_rope(q.numel(), k.numel(), B) / ms / 1e6
-            rows.append(dict(op="rope", pass_="fwd", shape=[Bsz, S, Hq, Hk, D], dtype="bf16",
-                             impl=name, ms=ms, gbps=gbps, pct_peak=100 * gbps / H100_PEAK_GBPS))
+            rows.append(_bw_row("rope", "fwd", [Bsz, S, Hq, Hk, D], name, fn,
+                                bytes_rope(q.numel(), k.numel(), B)))
 
 
 def bench_fused_ce(rows, lf, tokens_list, H=4096, V=128256):
@@ -165,21 +166,29 @@ def bench_fused_ce(rows, lf, tokens_list, H=4096, V=128256):
         w = (torch.randn(V, H, device="cuda") * H**-0.5).to(DT).requires_grad_(True)
         t = torch.randint(0, V, (N,), device="cuda")
         ref = eager(h, w, t)
+        runs, mems = {}, {}
         for name, fn in impls.items():
             _check(f"fused_ce/{name}", fn(*_own(h, w), t), ref, atol=2e-2, rtol=2e-2)
             _check_grads(f"fused_ce/{name}", lambda a, b, fn=fn: fn(a, b, t),
                          lambda a, b: eager(a, b, t), (h, w), None)
-
             hi, wi = _own(h, w)
 
             def run(fn=fn, hi=hi, wi=wi):
                 loss = fn(hi, wi, t)
                 torch.autograd.grad(loss, [hi, wi])
 
-            ms = time_ms(run)
-            mem = peak_mem_mb(run)
+            runs[name] = run
+            mems[name] = peak_mem_mb(run)
+        # GEMM-bound and drift-prone: interleave implementations over rounds, report median
+        times = {name: [] for name in impls}
+        for _ in range(CE_ROUNDS):
+            for name, run in runs.items():
+                times[name].append(time_ms(run))
+        for name, ts in times.items():
+            ts = sorted(ts)
             rows.append(dict(op="linear_cross_entropy", pass_="fwd+bwd", shape=[N, H, V],
-                             dtype="bf16", impl=name, ms=ms, peak_mem_mb=mem))
+                             dtype="bf16", impl=name, ms=ts[len(ts) // 2], ms_min=ts[0],
+                             ms_max=ts[-1], rounds=len(ts), peak_mem_mb=mems[name]))
 
 
 def main():
@@ -198,8 +207,9 @@ def main():
         r["pass"] = r.pop("pass_")
     path = write(args.out, {"env": env.capture(), "rows": rows})
     for r in rows:
-        extra = f"{r['gbps']:7.0f} GB/s {r['pct_peak']:5.1f}%" if "gbps" in r else \
-            f"peak {r['peak_mem_mb']:8.0f} MB"
+        extra = (f"gpu {r['graph_ms'] or float('nan'):7.3f} ms {r['gbps']:7.0f} GB/s "
+                 f"{r['pct_peak']:5.1f}%") if "gbps" in r else \
+            f"[{r['ms_min']:.2f}-{r['ms_max']:.2f}] peak {r['peak_mem_mb']:8.0f} MB"
         print(f"{r['op']:22s} {r['pass']:8s} {str(r['shape']):26s} {r['impl']:8s} "
               f"{r['ms']:8.3f} ms  {extra}")
     print("wrote", path)

@@ -1,6 +1,12 @@
 """Shared benchmarking helpers.
 
-Timing: triton.testing.do_bench (CUDA-event timed, L2 flushed between reps), median of reps.
+Two timings per measurement:
+  ms        wall time: triton.testing.do_bench (CUDA events, L2 flushed between reps), median.
+            Includes Python/launch overhead, so it moves with host CPU load.
+  graph_ms  GPU time: the same call captured in a CUDA graph and replayed
+            (triton.testing.do_bench_cudagraph), median. No host overhead, so this is what the
+            bandwidth numbers use. (No L2 flush between replays; at 16K tokens every operand is
+            larger than the 50 MB L2.)
 
 Bandwidth: "achieved GB/s" uses the *minimum* bytes each op must move to/from HBM
 (every input read once, every output written once), divided by measured time. It is the
@@ -19,6 +25,17 @@ RESULTS = Path(__file__).resolve().parents[1] / "results"
 
 def time_ms(fn) -> float:
     return triton.testing.do_bench(fn, warmup=25, rep=200, return_mode="median")
+
+
+def graph_ms(fn):
+    """GPU time via CUDA-graph replay, or None if the call can't be captured."""
+    try:
+        fn()
+        torch.cuda.synchronize()
+        return triton.testing.do_bench_cudagraph(fn, rep=200, return_mode="median")
+    except Exception:
+        torch.cuda.synchronize()
+        return None
 
 
 def peak_mem_mb(fn) -> float:
