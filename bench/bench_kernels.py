@@ -1,0 +1,179 @@
+"""Per-kernel microbenchmarks: eager PyTorch vs torch.compile vs ftk (Triton / CUDA) vs Liger.
+
+Every implementation is checked against the reference before it is timed.
+Usage:  python -m bench.bench_kernels  [--quick]
+"""
+import argparse
+
+import torch
+import torch.nn.functional as F
+
+from bench.common import (H100_PEAK_GBPS, bytes_rmsnorm, bytes_rope, bytes_swiglu, peak_mem_mb,
+                          time_ms, write)
+from ftk import env, ops, reference
+
+DT = torch.bfloat16
+B = 2  # bytes per bf16 element
+
+
+def _liger():
+    try:
+        from liger_kernel.transformers import functional as lf
+        return lf
+    except Exception:
+        return None
+
+
+def _fwd_bwd(fn, inputs, dy):
+    def run():
+        y = fn(*inputs)
+        torch.autograd.grad(y, [t for t in inputs if t.requires_grad], dy)
+    return run
+
+
+def _check(name, out, ref, atol=3e-2, rtol=3e-2):
+    torch.testing.assert_close(out.float(), ref.float(), atol=atol, rtol=rtol,
+                               msg=lambda m: f"{name}: {m}")
+
+
+def bench_rmsnorm(rows, lf, tokens_list, H=4096):
+    impls = {
+        "eager": reference.rmsnorm,
+        "compile": torch.compile(reference.rmsnorm),
+        "triton": lambda x, w: ops.rmsnorm(x, w, 1e-6, backend="triton"),
+        "cuda": lambda x, w: ops.rmsnorm(x, w, 1e-6, backend="cuda"),
+    }
+    if lf:
+        impls["liger"] = lambda x, w: lf.liger_rms_norm(x, w, 1e-6)
+    for N in tokens_list:
+        x = torch.randn(N, H, device="cuda", dtype=DT, requires_grad=True)
+        w = torch.randn(H, device="cuda", dtype=DT, requires_grad=True)
+        dy = torch.randn(N, H, device="cuda", dtype=DT)
+        ref = reference.rmsnorm(x, w)
+        for name, fn in impls.items():
+            _check(f"rmsnorm/{name}", fn(x, w), ref)
+            for bwd in (False, True):
+                run = _fwd_bwd(fn, (x, w), dy) if bwd else (lambda: fn(x, w))
+                ms = time_ms(run)
+                gbps = bytes_rmsnorm(N, H, B, bwd) / ms / 1e6
+                rows.append(dict(op="rmsnorm", pass_="fwd+bwd" if bwd else "fwd", shape=[N, H],
+                                 dtype="bf16", impl=name, ms=ms, gbps=gbps,
+                                 pct_peak=100 * gbps / H100_PEAK_GBPS))
+
+
+def bench_swiglu(rows, lf, tokens_list, I=14336):
+    impls = {
+        "eager": lambda g, u: F.silu(g) * u,
+        "compile": torch.compile(lambda g, u: F.silu(g) * u),
+        "triton": lambda g, u: ops.swiglu(g, u, backend="triton"),
+        "cuda": lambda g, u: ops.swiglu(g, u, backend="cuda"),
+    }
+    if lf:
+        impls["liger"] = lf.liger_swiglu
+    for N in tokens_list:
+        g = torch.randn(N, I, device="cuda", dtype=DT, requires_grad=True)
+        u = torch.randn(N, I, device="cuda", dtype=DT, requires_grad=True)
+        dy = torch.randn(N, I, device="cuda", dtype=DT)
+        ref = reference.swiglu(g, u)
+        for name, fn in impls.items():
+            _check(f"swiglu/{name}", fn(g, u), ref)
+            for bwd in (False, True):
+                run = _fwd_bwd(fn, (g, u), dy) if bwd else (lambda: fn(g, u))
+                ms = time_ms(run)
+                gbps = bytes_swiglu(N * I, B, bwd) / ms / 1e6
+                rows.append(dict(op="swiglu", pass_="fwd+bwd" if bwd else "fwd", shape=[N, I],
+                                 dtype="bf16", impl=name, ms=ms, gbps=gbps,
+                                 pct_peak=100 * gbps / H100_PEAK_GBPS))
+
+
+def bench_rope(rows, lf, tokens_list, Hq=32, Hk=8, D=128, S=2048):
+    for N in tokens_list:
+        Bsz = max(1, N // S)
+        q = torch.randn(Bsz, S, Hq, D, device="cuda", dtype=DT)
+        k = torch.randn(Bsz, S, Hk, D, device="cuda", dtype=DT)
+        inv = 1.0 / (10000 ** (torch.arange(0, D, 2, device="cuda").float() / D))
+        ang = torch.arange(S, device="cuda").float()[:, None] * inv
+        cos, sin = ang.cos(), ang.sin()
+        rq, rk = reference.apply_rope(q, k, cos, sin)
+        impls = {
+            "eager": lambda: reference.apply_rope(q, k, cos, sin),
+            "compile": (lambda f: lambda: f(q, k, cos, sin))(torch.compile(reference.apply_rope)),
+            # in place: applying it repeatedly keeps rotating the same buffers, which costs the
+            # same memory traffic as a fresh application
+            "triton": lambda: ops.apply_rope(q2, k2, cos, sin),
+        }
+        if lf:
+            c2 = torch.cat([cos, cos], -1)[None].to(DT)
+            s2 = torch.cat([sin, sin], -1)[None].to(DT)
+            qt, kt = q.transpose(1, 2).contiguous(), k.transpose(1, 2).contiguous()
+            impls["liger"] = lambda: lf.liger_rope(qt, kt, c2, s2)
+        q2, k2 = q.clone(), k.clone()
+        oq, ok = ops.apply_rope(q2.clone(), k2.clone(), cos, sin)
+        _check("rope/triton", oq, rq)
+        _check("rope/triton-k", ok, rk)
+        oq, _ = impls["compile"]()
+        _check("rope/compile", oq, rq)
+        if lf:
+            oq, _ = impls["liger"]()
+            _check("rope/liger", oq.transpose(1, 2), rq)
+        for name, fn in impls.items():
+            ms = time_ms(fn)
+            gbps = bytes_rope(q.numel(), k.numel(), B) / ms / 1e6
+            rows.append(dict(op="rope", pass_="fwd", shape=[Bsz, S, Hq, Hk, D], dtype="bf16",
+                             impl=name, ms=ms, gbps=gbps, pct_peak=100 * gbps / H100_PEAK_GBPS))
+
+
+def bench_fused_ce(rows, lf, tokens_list, H=4096, V=128256):
+    def eager(h, w, t):
+        return F.cross_entropy((h @ w.t()).float(), t)
+
+    impls = {
+        "eager": eager,
+        "compile": torch.compile(eager),
+        "triton": ops.fused_linear_cross_entropy,
+    }
+    if lf:
+        impls["liger"] = lf.liger_fused_linear_cross_entropy
+    for N in tokens_list:
+        h = (torch.randn(N, H, device="cuda") * 0.5).to(DT).requires_grad_(True)
+        w = (torch.randn(V, H, device="cuda") * H**-0.5).to(DT).requires_grad_(True)
+        t = torch.randint(0, V, (N,), device="cuda")
+        ref = eager(h, w, t)
+        for name, fn in impls.items():
+            _check(f"fused_ce/{name}", fn(h, w, t), ref, atol=2e-2, rtol=2e-2)
+
+            def run(fn=fn):
+                loss = fn(h, w, t)
+                torch.autograd.grad(loss, [h, w])
+
+            ms = time_ms(run)
+            mem = peak_mem_mb(run)
+            rows.append(dict(op="linear_cross_entropy", pass_="fwd+bwd", shape=[N, H, V],
+                             dtype="bf16", impl=name, ms=ms, peak_mem_mb=mem))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--out", default="kernels_h100.json")
+    args = ap.parse_args()
+    torch.manual_seed(0)
+    lf = _liger()
+    tokens = [4096] if args.quick else [4096, 16384]
+    rows = []
+    for fn in (bench_rmsnorm, bench_swiglu, bench_rope, bench_fused_ce):
+        fn(rows, lf, tokens)
+        print(f"done {fn.__name__}", flush=True)
+    for r in rows:
+        r["pass"] = r.pop("pass_")
+    path = write(args.out, {"env": env.capture(), "rows": rows})
+    for r in rows:
+        extra = f"{r['gbps']:7.0f} GB/s {r['pct_peak']:5.1f}%" if "gbps" in r else \
+            f"peak {r['peak_mem_mb']:8.0f} MB"
+        print(f"{r['op']:22s} {r['pass']:8s} {str(r['shape']):26s} {r['impl']:8s} "
+              f"{r['ms']:8.3f} ms  {extra}")
+    print("wrote", path)
+
+
+if __name__ == "__main__":
+    main()
