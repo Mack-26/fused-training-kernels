@@ -5,7 +5,7 @@
     "torch": "2.9.1+cu128",
     "triton": "3.5.1",
     "cuda": "12.8",
-    "git_commit": "038e68d",
+    "git_commit": "a4a81f4",
     "git_dirty": false,
     "timestamp": "2026-12-04T17:14:23"
   },

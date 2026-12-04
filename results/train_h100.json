@@ -5,7 +5,7 @@
     "torch": "2.9.1+cu128",
     "triton": "3.5.1",
     "cuda": "12.8",
-    "git_commit": "5a0a9fc",
+    "git_commit": "9fdc0f6",
     "git_dirty": false,
     "timestamp": "2026-12-04T16:55:48"
   },
@@ -29,7 +29,7 @@
         43414.726807473104
       ],
       "mode": "fixed_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "eager",
@@ -50,7 +50,7 @@
         45304.12504240154
       ],
       "mode": "max_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "eager",
@@ -71,7 +71,7 @@
         60333.480845679835
       ],
       "mode": "fixed_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "eager",
@@ -92,7 +92,7 @@
         65327.326145505016
       ],
       "mode": "max_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "liger",
@@ -113,7 +113,7 @@
         55310.36712470957
       ],
       "mode": "fixed_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "liger",
@@ -134,7 +134,7 @@
         65624.73566749608
       ],
       "mode": "max_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "ours",
@@ -155,7 +155,7 @@
         59419.641958141976
       ],
       "mode": "fixed_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "ours",
@@ -176,7 +176,7 @@
         65154.70773004967
       ],
       "mode": "max_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "ours",
@@ -197,7 +197,7 @@
         60575.73865144734
       ],
       "mode": "fixed_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "ours",
@@ -218,7 +218,7 @@
         66691.7174211252
       ],
       "mode": "max_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "ours_cuda",
@@ -239,7 +239,7 @@
         58722.88245027109
       ],
       "mode": "fixed_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     },
     {
       "kernels": "ours_cuda",
@@ -260,7 +260,7 @@
         64562.02609058766
       ],
       "mode": "max_batch",
-      "git_commit": "5a0a9fc"
+      "git_commit": "9fdc0f6"
     }
   ]
 }
