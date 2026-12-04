@@ -15,7 +15,7 @@ def ext():
         name="ftk_cuda",
         sources=sources,
         extra_include_paths=[str(_CSRC)],
-        extra_cflags=["-O3"],
-        extra_cuda_cflags=["-O3", "-lineinfo", "--expt-relaxed-constexpr"],
+        extra_cflags=["-O3", "-std=c++20"],
+        extra_cuda_cflags=["-O3", "-lineinfo", "--expt-relaxed-constexpr", "-std=c++20"],
         verbose=False,
     )
