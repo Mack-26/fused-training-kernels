@@ -42,24 +42,39 @@ def kernels_table():
 
 def train_table():
     d = json.loads((R / "train_h100.json").read_text())
-    out = ["| kernels | torch.compile | batch x seq | tokens/s | step (ms) | peak mem (GB) |",
-           "|---|---|---|---:|---:|---:|"]
+    out = ["| kernels | torch.compile | batch x seq | tokens/s (median of 3) | range | step (ms) | peak mem (GB) |",
+           "|---|---|---|---:|---:|---:|---:|"]
     for mode, title in (("fixed_batch", "same batch"), ("max_batch", "largest batch that fits")):
-        out.append(f"| **{title}** | | | | | |")
+        out.append(f"| **{title}** | | | | | | |")
         for r in d["rows"]:
             if r.get("mode") != mode:
                 continue
             if "tokens_per_s" not in r:
                 out.append(f"| {r['kernels']} | {r['compile']} | – | "
-                           f"{'OOM' if r.get('oom') else 'error'} | | |")
+                           f"{'OOM' if r.get('oom') else 'error'} | | | |")
                 continue
+            rng = (f"{r['tokens_per_s_min']:,.0f}–{r['tokens_per_s_max']:,.0f}"
+                   if "tokens_per_s_min" in r else "–")
             out.append(f"| {r['kernels']} | {r['compile']} | {r['batch']} x {r['seq']} | "
-                       f"{r['tokens_per_s']:,.0f} | {r['step_ms']:.0f} | {r['peak_mem_gb']:.1f} |")
+                       f"{r['tokens_per_s']:,.0f} | {rng} | {r['step_ms']:.0f} | "
+                       f"{r['peak_mem_gb']:.1f} |")
+    return "\n".join(out), d["env"]
+
+
+def ablations_table():
+    d = json.loads((R / "ablations_h100.json").read_text())
+    out = ["| ablation | variant | shape | time (ms) | % of HBM peak | peak extra mem (MB) |",
+           "|---|---|---|---:|---:|---:|"]
+    for r in d["rows"]:
+        pct = f"{r['pct_peak']:.1f}%" if "pct_peak" in r else "–"
+        mem = f"{r['peak_mem_mb']:.0f}" if "peak_mem_mb" in r else "–"
+        label = r["variant"] + (f" ({r['chunk_rows']} rows/chunk)" if "chunk_rows" in r else "")
+        out.append(f"| {r['ablation']} | {label} | {r['shape']} | {r['ms']:.3f} | {pct} | {mem} |")
     return "\n".join(out), d["env"]
 
 
 if __name__ == "__main__":
-    for f in (kernels_table, train_table):
+    for f in (kernels_table, train_table, ablations_table):
         try:
             t, e = f()
             print(t)
