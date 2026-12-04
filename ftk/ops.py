@@ -85,25 +85,25 @@ def swiglu(gate: torch.Tensor, up: torch.Tensor, backend: str = "triton") -> tor
 # ---------------------------------------------------------------- RoPE (in place)
 class _RoPEFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, cos, sin):
+    def forward(ctx, x, cos, sin):
         from ftk.triton.rope import rope_
-        rope_(q, k, cos, sin)
-        ctx.mark_dirty(q, k)
+        rope_(x, cos, sin)
+        ctx.mark_dirty(x)
         ctx.save_for_backward(cos, sin)
-        return q, k
+        return x
 
     @staticmethod
-    def backward(ctx, dq, dk):
+    def backward(ctx, dx):
         from ftk.triton.rope import rope_
         cos, sin = ctx.saved_tensors
-        dq, dk = dq.contiguous(), dk.contiguous()
-        rope_(dq, dk, cos, sin, inverse=True)
-        return dq, dk, None, None
+        dx = dx.contiguous()
+        rope_(dx, cos, sin, inverse=True)
+        return dx, None, None
 
 
 def apply_rope(q, k, cos, sin):
     """In-place rotary embedding. q: [B,S,Hq,D], k: [B,S,Hk,D], cos/sin: [S, D/2]."""
-    return _RoPEFn.apply(q, k, cos, sin)
+    return _RoPEFn.apply(q, cos, sin), _RoPEFn.apply(k, cos, sin)
 
 
 # ---------------------------------------------------------------- fused linear + CE
