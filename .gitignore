@@ -1,0 +1,8 @@
+.superpowers/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+build/
+*.so
+*.ncu-rep
+*.nsys-rep
