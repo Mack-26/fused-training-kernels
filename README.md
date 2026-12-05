@@ -1,6 +1,28 @@
 # fused-training-kernels
 
-Hand-written **Triton** and **CUDA C++** kernels, forward *and* backward, for the memory-bound operations of LLM training: **RMSNorm, SwiGLU, RoPE, and a chunked fused linear + cross-entropy**. They plug into a Llama-style model as drop-in `torch.autograd.Function`s.
+**Triton** and **CUDA C++** kernels, forward *and* backward, for the memory-bound operations of LLM training: **RMSNorm, SwiGLU, RoPE, and a chunked fused linear + cross-entropy**. They plug into a Llama-style model as drop-in `torch.autograd.Function`s.
+
+> Built with AI coding tools (Claude Code). I designed the experiments, chose the trade-offs and verified every number on H100.
+
+## Why I built this
+
+I wanted to understand where training time actually goes once the big matmuls are handled by
+cuBLAS, so I picked the memory-bound ops that sit between them and tried to beat what people
+actually use: `torch.compile` and Liger.
+
+What surprised me:
+- RMSNorm was the interesting one, and not because of the forward. The forward is easy and
+  everyone hits ~87% of bandwidth. The weight gradient is a sum over every row, and how you do
+  that reduction (no atomics, fp32 partials per program, one small final sum) is the whole
+  1.42x over `torch.compile`.
+- The fused cross-entropy did not win. `torch.compile` is 6% faster and Liger uses less memory.
+  I kept fp32 accumulation for the weight gradient on purpose and wrote down why.
+- CUDA C++ lost to Triton on GPU time but won on wall time at small sizes, because Triton's
+  launch overhead (~51 us vs 11 us) dominates there. I'd assumed GPU time was the whole story.
+
+What I'd do next: get Nsight Compute access (it was blocked on the machine I used) and look at
+why the CUDA SwiGLU stops at 86% of peak, and add an optional bf16 weight-gradient path to the
+fused cross-entropy to see how close it can get to Liger's memory.
 
 Every kernel is checked against PyTorch with pytest (53 tests), then benchmarked on an **NVIDIA H100 80GB HBM3** against eager PyTorch, `torch.compile` and [Liger-Kernel](https://github.com/linkedin/Liger-Kernel). Every number below comes from a file in `results/` and a script in `bench/`.
 
@@ -46,7 +68,7 @@ The fused kernel uses **6.6× less memory than eager** and runs **1.25× faster*
 \*Largest batch that fits, from the batch sizes {2, 4, 8, 12, 16, 24, 32}.
 
 - **Against eager:** 1.37× the tokens/s at the same batch, with **46% less peak memory** and **3× the batch** in 80 GB.
-- **Against `torch.compile`:** the hand-written kernels alone, with no compilation, reach 99% of compiled eager's throughput and fit a 1.5× larger batch. Combined with `torch.compile`, they're the fastest configuration measured: +0.6% at batch 4, +2.1% at the largest batch.
+- **Against `torch.compile`:** the custom kernels alone, with no compilation, reach 99% of compiled eager's throughput and fit a 1.5× larger batch. Combined with `torch.compile`, they're the fastest configuration measured: +0.6% at batch 4, +2.1% at the largest batch.
 - **Against Liger:** 1.08× at batch 4, on par at the largest batch.
 - **Loss parity:** 200 training steps with identical data and seed. Final loss is 6.27117 for eager, 6.27129 for the Triton kernels and 6.27121 for the CUDA kernels (`results/parity_h100.json`). The largest per-step difference is 0.046; the eager baseline does RoPE in bf16, while these kernels do it in fp32.
 
